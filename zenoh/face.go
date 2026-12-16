@@ -308,6 +308,7 @@ func (f *face) teardown() {
 	if s.faces[string(f.zid.Bytes())] == f {
 		delete(s.faces, string(f.zid.Bytes()))
 	}
+	s.faceUnindexLocked(f)
 	var finals []uint32
 	for qid, pq := range s.queries {
 		if pq.faces[f] {
@@ -624,7 +625,10 @@ func (f *face) handleDeclare(m *protocol.Declare) {
 				s.mu.Unlock()
 				return
 			}
-			f.subs[d.ID] = key
+			if _, again := f.subs[d.ID]; !again {
+				f.subs[d.ID] = key
+				s.sourceAddLocked(kindSub, key, false, f)
+			}
 			f.propagateLocked(kindSub, key)
 		}
 	case *protocol.UndeclareSubscriber:
@@ -632,6 +636,7 @@ func (f *face) handleDeclare(m *protocol.Declare) {
 		key, ok := f.subs[d.ID]
 		delete(f.subs, d.ID)
 		if ok {
+			s.sourceDelLocked(kindSub, key, false, f)
 			f.propagateLocked(kindSub, key)
 		} else {
 			s.mu.Unlock()
@@ -643,7 +648,11 @@ func (f *face) handleDeclare(m *protocol.Declare) {
 				s.mu.Unlock()
 				return
 			}
+			if old, again := f.qbls[d.ID]; again {
+				s.sourceDelLocked(kindQbl, key, old.complete, f)
+			}
 			f.qbls[d.ID] = remoteQueryable{key: key, complete: d.Complete}
+			s.sourceAddLocked(kindQbl, key, d.Complete, f)
 			f.propagateLocked(kindQbl, key)
 		}
 	case *protocol.UndeclareQueryable:
@@ -651,6 +660,7 @@ func (f *face) handleDeclare(m *protocol.Declare) {
 		q, ok := f.qbls[d.ID]
 		delete(f.qbls, d.ID)
 		if ok {
+			s.sourceDelLocked(kindQbl, q.key, q.complete, f)
 			f.propagateLocked(kindQbl, q.key)
 		} else {
 			s.mu.Unlock()
@@ -668,7 +678,10 @@ func (f *face) handleDeclare(m *protocol.Declare) {
 				s.mu.Unlock()
 				return
 			}
-			f.tokens[d.ID] = key
+			if !known {
+				f.tokens[d.ID] = key
+				s.sourceAddLocked(kindToken, key, false, f)
+			}
 			f.propagateLocked(kindToken, key)
 			// A token re-declared to answer an interest is news only to that
 			// interest; livelinessEvent sorts it out.
@@ -681,6 +694,7 @@ func (f *face) handleDeclare(m *protocol.Declare) {
 		key, ok := f.tokens[d.ID]
 		delete(f.tokens, d.ID)
 		if ok {
+			s.sourceDelLocked(kindToken, key, false, f)
 			f.propagateLocked(kindToken, key)
 		} else {
 			s.mu.Unlock()

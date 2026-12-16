@@ -336,6 +336,9 @@ type Session struct {
 	nextInterest uint32
 	nextExpr     uint16
 	localExprs   map[uint16]string // key-expr ids we declared
+	// sources are the faces' own entities by key (not in client mode): who
+	// declared what, for telling others (see sourceAddLocked).
+	sources [nKinds]keyTree[map[*face]sourceRef]
 	// exprMu also guards localExprs and the faces' remoteExprs: writers
 	// hold it and mu, so readers may hold either (resolving a message's
 	// key needs only this one).

@@ -94,6 +94,68 @@ func newRouterState() *routerState {
 	return rs
 }
 
+// sourceRef counts the entities of one kind and key a face declared (it may
+// declare the same key under several ids).
+type sourceRef struct {
+	n        int
+	complete int // how many are complete queryables
+}
+
+// sourceAddLocked records in s.sources that face f declared (k, key). Every
+// change of a live face's subs, qbls and tokens goes with a call of this or
+// of sourceDelLocked; faceUnindexLocked takes out what a lost face had.
+func (s *Session) sourceAddLocked(k declKind, key string, complete bool, f *face) {
+	if s.cfg.Mode == ModeClient || !f.live {
+		return // not used; or the face is being torn down, and was taken out
+	}
+	refs, ok := s.sources[k].get(key)
+	if !ok {
+		refs = map[*face]sourceRef{}
+		s.sources[k].put(key, refs)
+	}
+	ref := refs[f]
+	ref.n++
+	if complete {
+		ref.complete++
+	}
+	refs[f] = ref
+}
+
+// sourceDelLocked undoes one sourceAddLocked.
+func (s *Session) sourceDelLocked(k declKind, key string, complete bool, f *face) {
+	refs, _ := s.sources[k].get(key)
+	ref, ok := refs[f]
+	if !ok {
+		return
+	}
+	ref.n--
+	if complete {
+		ref.complete--
+	}
+	if ref.n > 0 {
+		refs[f] = ref
+		return
+	}
+	delete(refs, f)
+	if len(refs) == 0 {
+		s.sources[k].del(key)
+	}
+}
+
+// faceUnindexLocked takes everything of face f, which is gone, out of the
+// session's indexes.
+func (s *Session) faceUnindexLocked(f *face) {
+	for _, key := range f.subs {
+		s.sourceDelLocked(kindSub, key, false, f)
+	}
+	for _, q := range f.qbls {
+		s.sourceDelLocked(kindQbl, q.key, q.complete, f)
+	}
+	for _, key := range f.tokens {
+		s.sourceDelLocked(kindToken, key, false, f)
+	}
+}
+
 // sourceVisibleLocked reports whether the entities of face g are told to
 // dst: by region (crossesLocked), or, for dst nil (our announcement as a
 // source to the router mesh), all of our faces but routers.
@@ -162,29 +224,14 @@ func (s *Session) localSourcesLocked(k declKind, key string, dst *face) (present
 			}
 		}
 	}
-	for _, f := range s.faces {
+	refs, _ := s.sources[k].get(key)
+	for f, ref := range refs {
 		if !s.sourceVisibleLocked(f, dst) && !echoesOwnLocked(k, f, dst) {
 			continue
 		}
-		switch k {
-		case kindSub:
-			for _, fk := range f.subs {
-				if fk == key {
-					return true, false
-				}
-			}
-		case kindQbl:
-			for _, q := range f.qbls {
-				if q.key == key {
-					present, complete = true, complete || q.complete
-				}
-			}
-		case kindToken:
-			for _, fk := range f.tokens {
-				if fk == key {
-					return true, false
-				}
-			}
+		present, complete = true, complete || ref.complete > 0
+		if complete || k != kindQbl {
+			break
 		}
 	}
 	return present, complete
@@ -226,25 +273,15 @@ func (s *Session) keysLocked(k declKind, filter string, dst *face) []string {
 			}
 		}
 	}
-	for _, f := range s.faces {
-		if !s.sourceVisibleLocked(f, dst) && !echoesOwnLocked(k, f, dst) {
-			continue
-		}
-		switch k {
-		case kindSub:
-			for _, key := range f.subs {
+	s.sources[k].candidates(filter, func(key string, refs map[*face]sourceRef) bool {
+		for f := range refs {
+			if s.sourceVisibleLocked(f, dst) || echoesOwnLocked(k, f, dst) {
 				add(key)
-			}
-		case kindQbl:
-			for _, q := range f.qbls {
-				add(q.key)
-			}
-		case kindToken:
-			for _, key := range f.tokens {
-				add(key)
+				break
 			}
 		}
-	}
+		return true
+	})
 	out := make([]string, 0, len(set))
 	for key := range set {
 		out = append(out, key)
