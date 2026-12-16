@@ -339,6 +339,15 @@ type Session struct {
 	// sources are the faces' own entities by key (not in client mode): who
 	// declared what, for telling others (see sourceAddLocked).
 	sources [nKinds]keyTree[map[*face]sourceRef]
+	// Which faces a change of an entity may concern (see concernedLocked):
+	// wants counts the south faces' standing interests by key, told has the
+	// faces each entity is declared to, relays are the north faces, which
+	// are told everything.
+	wants  keyTree[map[*face]int]
+	told   [nKinds]map[string]map[*face]struct{}
+	relays map[*face]struct{}
+	// concernRound numbers the calls of concernedLocked (face.concerned).
+	concernRound uint64
 	// exprMu also guards localExprs and the faces' remoteExprs: writers
 	// hold it and mu, so readers may hold either (resolving a message's
 	// key needs only this one).
@@ -1038,7 +1047,7 @@ func (s *Session) established(f *face, l transport.Link, tr *transport.Unicast, 
 		close(f.ready)
 		return fmt.Errorf("zenoh: region of %s: %w", f.zid, err)
 	}
-	f.live = true
+	s.faceLiveLocked(f)
 	f.initial = s.snapshotLocked(f)
 	upstream := f.router != nil && s.needUpstreamLocked()
 	s.mu.Unlock()

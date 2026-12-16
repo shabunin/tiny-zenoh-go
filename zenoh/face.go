@@ -91,6 +91,10 @@ type face struct {
 	// routes are the cached routes of the data it brings.
 	routes routeCache[*dataRoute]
 
+	// concerned is the last Session.concernRound that listed the face
+	// (guarded by s.mu).
+	concerned uint64
+
 	// Guarded by s.mu.
 	remoteExprs map[uint16]string // key-expr ids it declared
 	subs        map[uint32]string // its subscribers (push faces)

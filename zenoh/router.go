@@ -142,6 +142,17 @@ func (s *Session) sourceDelLocked(k declKind, key string, complete bool, f *face
 	}
 }
 
+// faceLiveLocked opens face f, its role just assigned, for declarations.
+func (s *Session) faceLiveLocked(f *face) {
+	f.live = true
+	if f.relay != nil {
+		if s.relays == nil {
+			s.relays = map[*face]struct{}{}
+		}
+		s.relays[f] = struct{}{}
+	}
+}
+
 // faceUnindexLocked takes everything of face f, which is gone, out of the
 // session's indexes.
 func (s *Session) faceUnindexLocked(f *face) {
@@ -154,6 +165,108 @@ func (s *Session) faceUnindexLocked(f *face) {
 	for _, key := range f.tokens {
 		s.sourceDelLocked(kindToken, key, false, f)
 	}
+	for _, rs := range []*routerState{f.router, f.relay} {
+		if rs == nil {
+			continue
+		}
+		for id := range rs.interests {
+			s.dropInterestLocked(f, id)
+		}
+		for k := range rs.declared {
+			for key := range rs.declared[k] {
+				s.untellLocked(f, rs, declKind(k), key)
+			}
+		}
+	}
+	delete(s.relays, f)
+}
+
+// addInterestLocked keeps south face f's standing interest in under id.
+func (s *Session) addInterestLocked(f *face, id uint32, in *remoteInterest) {
+	if !f.live {
+		return // gone meanwhile
+	}
+	s.dropInterestLocked(f, id)
+	f.router.interests[id] = in
+	faces, ok := s.wants.get(in.key)
+	if !ok {
+		faces = map[*face]int{}
+		s.wants.put(in.key, faces)
+	}
+	faces[f]++
+}
+
+// dropInterestLocked forgets south face f's standing interest id, if any.
+func (s *Session) dropInterestLocked(f *face, id uint32) {
+	in := f.router.interests[id]
+	if in == nil {
+		return
+	}
+	delete(f.router.interests, id)
+	faces, _ := s.wants.get(in.key)
+	if faces[f] > 1 {
+		faces[f]--
+		return
+	}
+	delete(faces, f)
+	if len(faces) == 0 {
+		s.wants.del(in.key)
+	}
+}
+
+// tellLocked records that (k, key) is declared to face f as d. rs is f's
+// router or relay state.
+func (s *Session) tellLocked(f *face, rs *routerState, k declKind, key string, d *declared) {
+	rs.declared[k][key] = d
+	if s.told[k] == nil {
+		s.told[k] = map[string]map[*face]struct{}{}
+	}
+	faces := s.told[k][key]
+	if faces == nil {
+		faces = map[*face]struct{}{}
+		s.told[k][key] = faces
+	}
+	faces[f] = struct{}{}
+}
+
+// untellLocked undoes tellLocked.
+func (s *Session) untellLocked(f *face, rs *routerState, k declKind, key string) {
+	delete(rs.declared[k], key)
+	faces := s.told[k][key]
+	delete(faces, f)
+	if len(faces) == 0 {
+		delete(s.told[k], key)
+	}
+}
+
+// concernedLocked lists the faces that a change of (k, key) may have to be
+// told to: those it is declared to, those with a standing interest that
+// matches it, and the north faces. Usually that is very few of all faces,
+// which matters as every declaration of every node comes by here.
+func (s *Session) concernedLocked(k declKind, key string) []*face {
+	s.concernRound++
+	var out []*face
+	add := func(f *face) {
+		if f.concerned != s.concernRound {
+			f.concerned = s.concernRound
+			out = append(out, f)
+		}
+	}
+	for f := range s.relays {
+		add(f)
+	}
+	for f := range s.told[k][key] {
+		add(f)
+	}
+	s.wants.candidates(key, func(want string, faces map[*face]int) bool {
+		if want == "" || keyexpr.Intersect(want, key) {
+			for f := range faces {
+				add(f)
+			}
+		}
+		return true
+	})
+	return out
 }
 
 // sourceVisibleLocked reports whether the entities of face g are told to
@@ -343,7 +456,7 @@ func (o outbox) send() {
 	}
 }
 
-// routerUpdateLocked re-evaluates entity (k, key) for every face after its
+// routerUpdateLocked re-evaluates entity (k, key) for the faces after its
 // sources changed (because of face src, if not nil): south faces with a
 // matching Future interest get it declared once it exists (or re-declared
 // when a queryable's completeness changes), and undeclared when its last
@@ -351,7 +464,7 @@ func (o outbox) send() {
 // our south regions.
 func (s *Session) routerUpdateLocked(k declKind, key string, src *face, out outbox) {
 	s.meshOwnUpdateLocked(k, key, out)
-	for _, f := range s.faces {
+	for _, f := range s.concernedLocked(k, key) {
 		rs, relay := f.router, false
 		if rs == nil {
 			rs, relay = f.relay, true
@@ -361,16 +474,13 @@ func (s *Session) routerUpdateLocked(k declKind, key string, src *face, out outb
 		}
 		have := rs.declared[k][key]
 		interested := relay || f.futureInterestLocked(k, key)
-		// Looking for sources walks every face: only for those that were told
-		// or want to be. Asking it for all of them froze routers with
-		// hundreds of clients whenever nodes joined or left.
 		var present, complete bool
 		if have != nil || interested {
 			present, complete = s.sourcesLocked(k, key, f)
 		}
 		switch {
 		case have != nil && !present:
-			delete(rs.declared[k], key)
+			s.untellLocked(f, rs, k, key)
 			out.add(f, undeclMsg(k, have.id, key))
 		case have == nil && !present && !relay && k == kindToken && interested && f != src && !f.hasTokenLocked(key):
 			// Like zenoh-rust: a token the face was never told about (its
@@ -381,7 +491,7 @@ func (s *Session) routerUpdateLocked(k declKind, key string, src *face, out outb
 			out.add(f, undeclMsg(k, 0, key))
 		case present && have == nil && interested:
 			d := &declared{id: s.declIDLocked(rs, relay), complete: complete}
-			rs.declared[k][key] = d
+			s.tellLocked(f, rs, k, key, d)
 			out.add(f, declMsg(k, d.id, key, complete, nil))
 		case present && have != nil && k == kindQbl && have.complete != complete:
 			have.complete = complete
@@ -458,7 +568,7 @@ func (s *Session) relayedLocked(f *face, interest *uint32) []transport.Encoder {
 			d := f.relay.declared[k][key]
 			if d == nil {
 				d = &declared{id: s.declIDLocked(f.relay, true), complete: complete}
-				f.relay.declared[k][key] = d
+				s.tellLocked(f, f.relay, k, key, d)
 			}
 			out = append(out, declMsg(k, d.id, key, complete, interest))
 		}
@@ -479,7 +589,7 @@ func (f *face) futureInterestLocked(k declKind, key string) bool {
 func (s *Session) routerInterest(f *face, m *protocol.Interest) {
 	if m.Mode == protocol.InterestFinal {
 		s.mu.Lock()
-		delete(f.router.interests, m.ID)
+		s.dropInterestLocked(f, m.ID)
 		s.mu.Unlock()
 		return
 	}
@@ -496,7 +606,7 @@ func (s *Session) routerInterest(f *face, m *protocol.Interest) {
 	current := m.Mode == protocol.InterestCurrent || m.Mode == protocol.InterestCurrentFuture
 	if future {
 		s.mu.Lock()
-		f.router.interests[m.ID] = in
+		s.addInterestLocked(f, m.ID, in)
 		s.mu.Unlock()
 	}
 	if current {
@@ -547,7 +657,7 @@ func (s *Session) answerInterest(f *face, m *protocol.Interest, in *remoteIntere
 					rs.nextID++
 					d = &declared{id: rs.nextID, complete: complete}
 					if future {
-						rs.declared[k][key] = d // it will be kept up to date
+						s.tellLocked(f, rs, k, key, d) // it will be kept up to date
 					}
 				}
 				msgs = append(msgs, declMsg(k, d.id, key, complete, &id))
