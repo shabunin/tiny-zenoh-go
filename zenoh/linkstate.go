@@ -673,7 +673,9 @@ func (n *lsNetwork) singlehopStates(states []lsLocal) []lsSend {
 			}
 		} else {
 			nd := n.nodes[i]
-			if nd.sn >= st.ls.sn {
+			// A neighbour of the node may relay its state, without the links,
+			// before the node's own with the same sn gets here.
+			if nd.sn > st.ls.sn || nd.sn == st.ls.sn && len(st.links) == 0 {
 				continue
 			}
 			nd.sn = st.ls.sn
