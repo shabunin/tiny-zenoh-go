@@ -36,6 +36,9 @@ func FuzzDeserialize(f *testing.F) {
 		f.Add(append([]byte{byte(i), 0xff, 0xff, 0xff, 0xff, 0x0f}, b...))
 	}
 	f.Add([]byte{25, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01})
+	// Maps of several keys, which serialize in any order, and of a NaN.
+	f.Add([]byte("\x19\x03\x01a\x011\x01b\x012\x01c\x013"))
+	f.Add([]byte("\x1b\x02\x01a\x01\x00\x00\x00\x00\x00\xf8\x7f\x01b\x00\x00\x00\x00\x00\x00\xf8\x3f"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) == 0 {
 			return
@@ -105,15 +108,44 @@ func roundTrip(t *testing.T, data []byte, ptrs ...reflect.Value) {
 	for i, p := range back {
 		vals2[i] = reflect.ValueOf(p).Elem().Interface()
 	}
-	b2, err := Serialize(vals2...)
-	if err != nil || !bytes.Equal(b, b2) {
-		t.Fatalf("%x: serialization not stable: %x then %x (%v)", data, b, b2, err)
+	for i := range vals {
+		if !sameValue(t, vals[i], vals2[i]) {
+			t.Fatalf("%x: serialization not stable: %#v then %#v", data, vals[i], vals2[i])
+		}
 	}
-	// Maps have no order and floats may be NaN: compare those by bytes.
+	// A map may come back in another order.
 	if len(vals) == 1 && reflect.TypeOf(vals[0]).Kind() != reflect.Map && !bytes.Equal(b, data) &&
 		!hasLongVarInt(data) {
 		t.Fatalf("%x decodes to %#v, which serializes to %x", data, vals, b)
 	}
+}
+
+// sameValue compares what a and b serialize to, as floats may be NaN, and
+// maps entry by entry, as they serialize in any order.
+func sameValue(t *testing.T, a, b any) bool {
+	t.Helper()
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Kind() == reflect.Map {
+		if va.Len() != vb.Len() {
+			return false
+		}
+		for _, k := range va.MapKeys() {
+			v := vb.MapIndex(k)
+			if !v.IsValid() || !sameValue(t, va.MapIndex(k).Interface(), v.Interface()) {
+				return false
+			}
+		}
+		return true
+	}
+	ba, err := Serialize(a)
+	if err != nil {
+		t.Fatalf("Serialize(%#v): %v", a, err)
+	}
+	bb, err := Serialize(b)
+	if err != nil {
+		t.Fatalf("Serialize(%#v): %v", b, err)
+	}
+	return bytes.Equal(ba, bb)
 }
 
 // hasLongVarInt reports whether data may hold a non-minimal LEB128 (a
