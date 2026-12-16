@@ -73,6 +73,8 @@ type meshState struct {
 	net    *lsNetwork
 	remote [nKinds]map[string]map[string]qInfo // key -> source router zid -> info
 	own    [nKinds]map[string]qInfo            // entities we announced as source
+	// remoteKeys are the keys of remote, to find those matching another.
+	remoteKeys [nKinds]keyTree[struct{}]
 
 	treesPending bool // a recomputation of the trees is scheduled
 }
@@ -275,11 +277,13 @@ func (s *Session) meshDeclare(f *face, m *protocol.Declare) {
 		delete(set, router)
 		if len(set) == 0 {
 			delete(mesh.remote[k], key)
+			mesh.remoteKeys[k].del(key)
 		}
 	} else {
 		if set == nil {
 			set = map[string]qInfo{}
 			mesh.remote[k][key] = set
+			mesh.remoteKeys[k].put(key, struct{}{})
 		}
 		set[router] = info
 	}
@@ -430,6 +434,7 @@ func (s *Session) meshRoutersGoneLocked(m *meshState, removed []ZID, out outbox)
 			}
 			if len(set) == 0 {
 				delete(m.remote[k], key)
+				m.remoteKeys[k].del(key)
 			}
 			if hit {
 				changes = append(changes, change{declKind(k), key})

@@ -100,4 +100,79 @@ func TestRouterUpdateScales(t *testing.T) {
 			})
 		}
 	}
+
+	// Nor must it when someone has an interest in the whole fleet, as a
+	// zenoh-pico node that publishes to or queries all of it: whether there
+	// is any subscriber is known without listing them all.
+	for _, c := range []struct {
+		name string
+		k    declKind
+		key  string
+	}{
+		{"subscriber and fleet publisher", kindSub, "fleet/d%d/desired/**"},
+		{"queryable and fleet querier", kindQbl, "fleet/d%d/cmd/**"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			compare(t, constant, func(n int) time.Duration {
+				s, faces := fleetRouter(n)
+				wide := &remoteInterest{mode: protocol.InterestCurrentFuture, aggregate: true, key: "fleet/**",
+					opts: protocol.InterestSubscribers | protocol.InterestQueryables}
+				s.addInterestLocked(fleetClient(s, "wide"), 1, wide)
+				key := fmt.Sprintf(c.key, n-1)
+				cost := timePer(func() { s.routerUpdateLocked(c.k, key, faces[n-1], outbox{}) })
+				if wide.agg[c.k] == nil {
+					t.Fatal("the wide interest was not told")
+				}
+				return cost
+			})
+		})
+	}
+
+	// A subscriber to the telemetry of all: each publisher has to be told,
+	// so 16 times the work for 16 times the clients. Listing all
+	// subscribers for each publisher makes it 256 times; those of the mesh
+	// (a second fleet, at another router) count as well.
+	for _, remote := range []bool{false, true} {
+		name := "dashboard"
+		if remote {
+			name = "dashboard in a mesh"
+		}
+		t.Run(name, func(t *testing.T) {
+			const linear = 70
+			compare(t, linear, func(n int) time.Duration {
+				s, faces := fleetRouter(n)
+				if remote {
+					m := &meshState{}
+					for k := range m.remote {
+						m.remote[k] = map[string]map[string]qInfo{}
+					}
+					for i := range n {
+						key := fmt.Sprintf("other/d%d/desired/**", i)
+						m.remote[kindSub][key] = map[string]qInfo{"router": {}}
+						m.remoteKeys[kindSub].put(key, struct{}{})
+					}
+					s.meshes[Region{}] = m
+				}
+				dash := fleetClient(s, "dashboard")
+				return timePer(func() {
+					s.sourceAddLocked(kindSub, "fleet/**", false, dash)
+					for _, f := range faces {
+						s.aggregateUpdateLocked(f, kindSub, "fleet/**", outbox{})
+					}
+					told := 0
+					for _, f := range faces {
+						if in := f.router.interests[4]; in.agg[kindSub] != nil {
+							told++
+							in.agg[kindSub] = nil
+						}
+						f.outQ = nil
+					}
+					if told != n {
+						t.Fatalf("%d of %d publishers told", told, n)
+					}
+					s.sourceDelLocked(kindSub, "fleet/**", false, dash)
+				})
+			})
+		})
+	}
 }

@@ -223,6 +223,97 @@ func checkIndexes(t *testing.T, s *Session, keys []string) {
 	}
 }
 
+// checkMeshKeys checks that the tree of remote keys of each mesh of s has the
+// keys of its table.
+func checkMeshKeys(t *testing.T, s *Session) (n int) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.meshes {
+		for k := range m.remote {
+			got := 0
+			m.remoteKeys[k].candidates("", func(key string, _ struct{}) bool {
+				got++
+				if len(m.remote[k][key]) == 0 {
+					t.Errorf("kind %d: %q left in the tree", k, key)
+				}
+				return true
+			})
+			if got != len(m.remote[k]) {
+				t.Errorf("kind %d: %d remote keys in the tree, %d in the table", k, got, len(m.remote[k]))
+			}
+			n += got
+		}
+	}
+	return n
+}
+
+// What another router declares, undeclares or loses is found by a zenoh-pico
+// style aggregate interest, here through the tree of remote keys.
+func TestRouterRemoteKeys(t *testing.T) {
+	no := ScoutingConfig{Disable: true}
+	a, err := Open(Config{Mode: ModeRouter, Listen: []string{"tcp/127.0.0.1:0"}, Scouting: no})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := Open(Config{Mode: ModeRouter, Listen: []string{}, Connect: a.Locators(), Scouting: no})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	f := indexFace(a, 1, protocol.Client, true)
+	in := &remoteInterest{mode: protocol.InterestCurrentFuture, key: "f/d1/x", aggregate: true,
+		opts: protocol.InterestSubscribers | protocol.InterestQueryables}
+	a.mu.Lock()
+	a.addInterestLocked(f, 1, in)
+	a.mu.Unlock()
+	declared := func(k declKind, complete bool) func() bool {
+		return func() bool {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return in.agg[k] != nil && in.agg[k].complete == complete
+		}
+	}
+	gone := func(k declKind) func() bool {
+		return func() bool {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return in.agg[k] == nil
+		}
+	}
+	sub, err := b.DeclareSubscriber("f/**", func(Sample) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a remote subscriber", declared(kindSub, false))
+	part, err := b.DeclareQueryable("f/d1/$*x", func(*Query) {}) // matches, not complete
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a remote queryable", declared(kindQbl, false))
+	whole, err := b.DeclareQueryable("f/*/x", func(*Query) {}, WithComplete(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a complete remote queryable", declared(kindQbl, true))
+	if checkMeshKeys(t, a) < 3 {
+		t.Error("remote keys missing")
+	}
+	_ = sub.Undeclare()
+	waitFor(t, "the subscriber to go", gone(kindSub))
+	_ = whole.Undeclare()
+	waitFor(t, "only the incomplete queryable", declared(kindQbl, false))
+	checkMeshKeys(t, a)
+	_ = part // goes with its router
+	_ = b.Close()
+	waitFor(t, "the other router's queryable to go", gone(kindQbl))
+	if n := checkMeshKeys(t, a); n != 0 {
+		t.Errorf("%d remote keys left", n)
+	}
+	f.teardown()
+}
+
 func TestRouterIndexes(t *testing.T) {
 	keys := []string{"f/d1/cmd/**", "f/d2/cmd/**", "f/d1/cmd/a", "f/d1/alive", "f/d2/alive", "f/**", "**", "f/*/alive", "g", "*/d1/**", "f/d1/@x"}
 	for _, mode := range []Mode{ModeRouter, ModePeer} {

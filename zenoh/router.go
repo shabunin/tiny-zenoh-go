@@ -350,48 +350,72 @@ func (s *Session) localSourcesLocked(k declKind, key string, dst *face) (present
 	return present, complete
 }
 
-// keysLocked lists the distinct keys of kind k known from sources visible
-// to dst that intersect filter ("" = all).
-func (s *Session) keysLocked(k declKind, filter string, dst *face) []string {
-	set := map[string]bool{}
-	add := func(key string) {
-		if filter == "" || keyexpr.Intersect(filter, key) {
-			set[key] = true
-		}
-	}
+// eachKeyLocked calls fn, until it returns false, with the keys of kind k
+// known from sources visible to dst that may intersect filter ("" = all), or,
+// with above set, that may include it. fn checks that they do. A key with
+// several sources may come more than once.
+func (s *Session) eachKeyLocked(k declKind, filter string, dst *face, above bool, fn func(key string) bool) {
 	if dst == nil || dst.relay == nil {
 		switch k {
 		case kindSub:
 			for _, sub := range s.subs {
-				if sub.remote() {
-					add(sub.key.String())
+				if sub.remote() && !fn(sub.key.String()) {
+					return
 				}
 			}
 		case kindQbl:
 			for _, q := range s.queryables {
-				if q.remote() {
-					add(q.key.String())
+				if q.remote() && !fn(q.key.String()) {
+					return
 				}
 			}
 		case kindToken:
 			for _, t := range s.localTokens {
-				add(t.key)
-			}
-		}
-		if dst != nil {
-			for _, m := range s.meshes {
-				for key := range m.remote[k] {
-					add(key)
+				if !fn(t.key) {
+					return
 				}
 			}
 		}
 	}
-	s.sources[k].candidates(filter, func(key string, refs map[*face]sourceRef) bool {
+	more := true
+	if dst != nil && dst.relay == nil {
+		remote := func(key string, _ struct{}) bool {
+			more = fn(key)
+			return more
+		}
+		for _, m := range s.meshes {
+			if above {
+				m.remoteKeys[k].above(filter, remote)
+			} else {
+				m.remoteKeys[k].candidates(filter, remote)
+			}
+			if !more {
+				return
+			}
+		}
+	}
+	ofFaces := func(key string, refs map[*face]sourceRef) bool {
 		for f := range refs {
 			if s.sourceVisibleLocked(f, dst) || echoesOwnLocked(k, f, dst) {
-				add(key)
-				break
+				return fn(key)
 			}
+		}
+		return true
+	}
+	if above {
+		s.sources[k].above(filter, ofFaces)
+	} else {
+		s.sources[k].candidates(filter, ofFaces)
+	}
+}
+
+// keysLocked lists the distinct keys of kind k known from sources visible
+// to dst that intersect filter ("" = all).
+func (s *Session) keysLocked(k declKind, filter string, dst *face) []string {
+	set := map[string]bool{}
+	s.eachKeyLocked(k, filter, dst, false, func(key string) bool {
+		if filter == "" || keyexpr.Intersect(filter, key) {
+			set[key] = true
 		}
 		return true
 	})
@@ -507,16 +531,19 @@ func (s *Session) routerUpdateLocked(k declKind, key string, src *face, out outb
 // intersects aggKey, and for queryables whether one of them is complete and
 // includes aggKey (zenoh-rust's QueryableInfoType::aggregate).
 func (s *Session) aggregateLocked(k declKind, aggKey string, f *face) (present, complete bool) {
-	for _, key := range s.keysLocked(k, aggKey, f) {
-		present = true
-		if k != kindQbl {
-			break
-		}
-		if _, c := s.sourcesLocked(k, key, f); c && keyexpr.Include(key, aggKey) {
-			complete = true
-			break
-		}
+	s.eachKeyLocked(k, aggKey, f, false, func(key string) bool {
+		present = aggKey == "" || keyexpr.Intersect(aggKey, key)
+		return !present
+	})
+	if !present || k != kindQbl {
+		return present, false
 	}
+	s.eachKeyLocked(k, aggKey, f, true, func(key string) bool {
+		if keyexpr.Include(key, aggKey) {
+			_, complete = s.sourcesLocked(k, key, f)
+		}
+		return !complete
+	})
 	return present, complete
 }
 
