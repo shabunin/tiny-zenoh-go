@@ -322,9 +322,15 @@ func (s *Session) routerUpdateLocked(k declKind, key string, src *face, out outb
 		if rs == nil || !f.live {
 			continue
 		}
-		present, complete := s.sourcesLocked(k, key, f)
 		have := rs.declared[k][key]
 		interested := relay || f.futureInterestLocked(k, key)
+		// Looking for sources walks every face: only for those that were told
+		// or want to be. Asking it for all of them froze routers with
+		// hundreds of clients whenever nodes joined or left.
+		var present, complete bool
+		if have != nil || interested {
+			present, complete = s.sourcesLocked(k, key, f)
+		}
 		switch {
 		case have != nil && !present:
 			delete(rs.declared[k], key)
