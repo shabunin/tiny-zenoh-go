@@ -452,11 +452,12 @@ func FuzzConcreteFastPath(f *testing.F) {
 	for _, c := range [][2]string{
 		{"**", "a/b"}, {"a/**", "a"}, {"a/*/c", "a/b/c"}, {"**/b/**/c", "a/b/x/b/c"},
 		{"a$*b/**", "axyb/c"}, {"$*a$*", "bab"}, {"a/**/b", "a/b/b/b"}, {"*/**/*", "x"},
+		{"**/@a/**/b", "x/@a/@a/b"}, {"**/@t/**", "d/x/@t/y"}, {"d/*/@c", "d/x/@c"}, {"**/a/**/b", "a/@x/a/b"},
 	} {
 		f.Add(c[0], c[1])
 	}
 	f.Fuzz(func(t *testing.T, pat, key string) {
-		if Validate(pat) != nil || Validate(key) != nil || !plain(pat) || !plain(key) || !concrete(key) {
+		if Validate(pat) != nil || Validate(key) != nil || !concrete(key) {
 			return
 		}
 		want := matchChunks(compile(pat), strings.Split(key, "/"))

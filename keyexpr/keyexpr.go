@@ -164,10 +164,7 @@ func Match(e, key string) bool {
 	if e == "" || key == "" {
 		return false
 	}
-	if plain(e) && plain(key) {
-		return globKey(e, key)
-	}
-	return matchChunks(compile(e), strings.Split(key, "/"))
+	return globKey(e, key)
 }
 
 // Intersect reports whether key expressions a and b share a concrete key.
@@ -178,15 +175,13 @@ func Intersect(a, b string) bool {
 	if a == b {
 		return true
 	}
-	if plain(a) && plain(b) {
-		// The common case, a concrete key against a pattern, without
-		// compiling either.
-		if concrete(b) {
-			return globKey(a, b)
-		}
-		if concrete(a) {
-			return globKey(b, a)
-		}
+	// The common case, a concrete key against a pattern, without compiling
+	// either.
+	if concrete(b) {
+		return globKey(a, b)
+	}
+	if concrete(a) {
+		return globKey(b, a)
 	}
 	return intersectChunks(compile(a), compile(b))
 }
@@ -199,7 +194,7 @@ func Include(a, b string) bool {
 	if a == b {
 		return true
 	}
-	if plain(a) && plain(b) && concrete(b) {
+	if concrete(b) {
 		return globKey(a, b)
 	}
 	return includesChunks(compile(a), compile(b))
@@ -208,10 +203,6 @@ func Include(a, b string) bool {
 // -----------------------------------------------------------------------------
 // Concrete keys against patterns, without allocating
 // -----------------------------------------------------------------------------
-
-// plain reports that s has no verbatim chunk (no '@' at all, to keep the
-// test cheap): "*", "**" and "$*" then match any chunk.
-func plain(s string) bool { return strings.IndexByte(s, '@') < 0 }
 
 // concrete reports that s has no wildcard.
 func concrete(s string) bool { return strings.IndexByte(s, '*') < 0 }
@@ -225,9 +216,15 @@ func chunkAt(s string, i int) (string, int) {
 	return s[i:], len(s) + 1
 }
 
-// globKey matches the concrete key against pattern pat (both plain): the
-// classic wildcard match with "**" as the star over chunks, which only
-// ever needs to backtrack to the last "**" (O(len(pat)·len(key))).
+// globKey matches the concrete key against pattern pat: the classic wildcard
+// match with "**" as the star over chunks, which only ever needs to
+// backtrack to the last "**" (O(len(pat)·len(key))).
+//
+// That also holds with verbatim chunks, which "**" can't take. When the last
+// "**" is stopped by one, an earlier "**" taking more chunks can't help: what
+// follows it in the pattern would match further on in the key, so the earlier
+// "**" would have to take the chunk that stopped the last one, or the first
+// verbatim chunk that the pattern matched between the two.
 func globKey(pat, key string) bool {
 	p, k := 0, 0
 	starP, starK := -1, -1
@@ -247,6 +244,9 @@ func globKey(pat, key string) bool {
 		if starP < 0 {
 			return false
 		}
+		if strings.HasPrefix(key[starK:], "@") {
+			return false
+		}
 		_, starK = chunkAt(key, starK) // the "**" takes one more chunk
 		p, k = starP, starK
 	}
@@ -261,12 +261,13 @@ func globKey(pat, key string) bool {
 }
 
 // globChunk matches a concrete chunk against a pattern chunk: "*", or text
-// with "$*" matching any run of characters.
+// with "$*" matching any run of characters. A verbatim chunk only matches
+// itself.
 func globChunk(pc, kc string) bool {
 	if pc == "*" {
-		return true
+		return !strings.HasPrefix(kc, "@")
 	}
-	if strings.IndexByte(pc, '$') < 0 {
+	if strings.IndexByte(pc, '$') < 0 || strings.HasPrefix(kc, "@") {
 		return pc == kc
 	}
 	i, j := 0, 0

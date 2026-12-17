@@ -176,3 +176,36 @@ func TestRouterUpdateScales(t *testing.T) {
 		})
 	}
 }
+
+// Finding who wants a message, among all clients, costs the same on keys with
+// verbatim chunks as without: no key expression is compiled for it. All of
+// them once were: a router with 1000 clients took twice the memory.
+func TestVerbatimKeysCostTheSame(t *testing.T) {
+	for _, at := range []string{"", "@"} {
+		_, faces := fleetRouter(200)
+		for i, f := range faces {
+			f.subs[1] = fmt.Sprintf("fleet/d%d/%sdesired/**", i, at)
+			f.qbls[2] = remoteQueryable{key: fmt.Sprintf("fleet/d%d/%scmd/**", i, at)}
+		}
+		faces[7].subs[9] = "**/" + at + "desired/**"
+		data, query := "fleet/d100/"+at+"desired/x", "fleet/d100/"+at+"cmd/on"
+		var subs, qbls int
+		per := testing.AllocsPerRun(10, func() {
+			subs, qbls = 0, 0
+			for _, f := range faces {
+				if f.wantsDataLocked(data) {
+					subs++
+				}
+				if f.wantsQueryLocked(query, TargetBestMatching) {
+					qbls++
+				}
+			}
+		})
+		if subs != 2 || qbls != 1 {
+			t.Errorf("%s: %d subscribers, want 2; %s: %d queryables, want 1", data, subs, query, qbls)
+		}
+		if per != 0 {
+			t.Errorf("%s: %v allocations", data, per)
+		}
+	}
+}

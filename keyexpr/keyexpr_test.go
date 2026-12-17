@@ -1,6 +1,9 @@
 package keyexpr
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestMatch(t *testing.T) {
 	cases := []struct {
@@ -177,6 +180,24 @@ func TestVerbatim(t *testing.T) {
 		{"a/**/@v", "a/b/c/@v", true, true},
 		{"a/**", "a/b/**", true, true},
 		{"a/**/b", "a/@x/b", false, false},
+		// "**" stops at a verbatim chunk, and one before it can't help
+		{"**/b", "a/@x/b", false, false},
+		{"**/a/**/b", "a/@x/a/b", false, false},
+		{"**/@x/**/b", "a/@x/@x/b", false, false},
+		{"**/@x/@x/**", "@x/@x/@x/b", false, false},
+		{"**/@x/**/b", "a/@x/a/b/b", true, true},
+		{"a/**/@x/**", "a/@x", true, true},
+		{"**/@x/**", "a/@y/@x/b", false, false},
+		// two kinds of keys never overlap, unlike without the '@'
+		{"**/@tele/**", "n/s1/d/17/@tele/ev/x", true, true},
+		{"**/@ev/**", "n/s1/d/17/@tele/ev/x", false, false},
+		// only a leading '@' makes a chunk verbatim, and it does so whatever
+		// the pattern around it
+		{"*", "a@x", true, true},
+		{"**/$*@x", "a/b@x", true, true},
+		{"$*x", "@x", false, false},
+		{"$*", "@", false, false},
+		{"*/@", "a/@", true, true},
 	} {
 		if got := Intersect(c.a, c.b); got != c.inter {
 			t.Errorf("Intersect(%s, %s) = %v", c.a, c.b, got)
@@ -190,6 +211,75 @@ func TestVerbatim(t *testing.T) {
 	}
 	if Match("demo/**", "demo/@adv/x") || !Match("demo/@adv/*", "demo/@adv/x") || Match("*", "@x") {
 		t.Error("Match ignores verbatim chunks")
+	}
+}
+
+// TestConcreteExhaustive compares the fast path for concrete keys with the
+// general relations, for every pattern and key of up to 4 chunks.
+func TestConcreteExhaustive(t *testing.T) {
+	keysOf := func(chunks ...string) []string {
+		all, last := []string{}, []string{""}
+		for range 4 {
+			var next []string
+			for _, k := range last {
+				for _, c := range chunks {
+					next = append(next, strings.TrimPrefix(k+"/"+c, "/"))
+				}
+			}
+			all, last = append(all, next...), next
+		}
+		return all
+	}
+	keys := keysOf("a", "b", "@a", "@b")
+	split := make([][]string, len(keys))
+	pcs := make([][]patChunk, len(keys))
+	for i, k := range keys {
+		split[i], pcs[i] = strings.Split(k, "/"), compile(k)
+	}
+	matches := 0
+	for _, pat := range keysOf("a", "@a", "@b", "*", "**", "$*a") {
+		pc := compile(pat)
+		for i, k := range keys {
+			want := matchChunks(pc, split[i])
+			if want {
+				matches++
+			}
+			if Match(pat, k) != want || Intersect(pat, k) != want || Intersect(k, pat) != want || Include(pat, k) != want {
+				t.Fatalf("%q, %q: Match %v, Intersect %v and %v, Include %v, want %v", pat, k,
+					Match(pat, k), Intersect(pat, k), Intersect(k, pat), Include(pat, k), want)
+			}
+			if g := intersectChunks(pc, pcs[i]); g != want {
+				t.Fatalf("intersectChunks(%q, %q) = %v, want %v", pat, k, g, want)
+			}
+		}
+	}
+	if matches < 1000 {
+		t.Errorf("only %d matches", matches)
+	}
+}
+
+// TestConcreteNoAllocs: a router runs these for each message and declaration,
+// so a concrete key must not be compiled, with verbatim chunks or without.
+func TestConcreteNoAllocs(t *testing.T) {
+	for _, c := range [][2]string{
+		{"d/17/cmd/**", "d/17/cmd/on"},
+		{"**/tele/**", "n/s1/d/17/tele/t"},
+		{"d/17/@cmd/**", "d/17/@cmd/on"},
+		{"d/18/@cmd/**", "d/17/@cmd/on"},
+		{"**/@tele/**", "n/s1/d/17/@tele/t"},
+		{"**/@ev/**", "n/s1/d/17/@tele/t"},
+		{"d/$*7/@cmd/*", "d/17/@cmd/on"},
+	} {
+		for name, f := range map[string]func(){
+			"Match":             func() { Match(c[0], c[1]) },
+			"Intersect":         func() { Intersect(c[0], c[1]) },
+			"Intersect swapped": func() { Intersect(c[1], c[0]) },
+			"Include":           func() { Include(c[0], c[1]) },
+		} {
+			if n := testing.AllocsPerRun(100, f); n != 0 {
+				t.Errorf("%s(%s, %s): %v allocations", name, c[0], c[1], n)
+			}
+		}
 	}
 }
 

@@ -175,6 +175,50 @@ func TestACLDecisions(t *testing.T) {
 	}
 }
 
+// Rules and verbatim chunks: a rule on d/17/** covers no key with an @chunk
+// below it, neither to allow nor to deny, and a rule naming the chunk covers
+// just that one (as zenoh-rust: keyexpr inclusion).
+func TestACLVerbatim(t *testing.T) {
+	for _, perm := range []ACLPermission{ACLAllow, ACLDeny} {
+		def := ACLDeny
+		if perm == ACLDeny {
+			def = ACLAllow
+		}
+		e, err := newACL(&ACLConfig{
+			DefaultPermission: def,
+			Rules: []ACLRule{{ID: "r", Messages: []ACLMessage{ACLPut}, Permission: perm,
+				KeyExprs: []string{"d/17/**", "d/17/@tele/**", "d/*/@alive", "**/@x/**/y"}}},
+			Subjects: []ACLSubject{{ID: "tcp", LinkProtocols: []string{"tcp"}}},
+			Policies: []ACLPolicy{{Rules: []string{"r"}, Subjects: []string{"tcp"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subj := e.subjectsOf([]aclSubject{{"eth0", "", "", "tcp", "1"}})
+		for key, covered := range map[string]bool{
+			"d/17/a":          true,
+			"d/17/@tele/t":    true,
+			"d/17/@tele/a/b":  true,
+			"d/17/@tele/@x":   false,
+			"d/17/@cmd/on":    false,
+			"d/17/@telex/t":   false,
+			"d/18/@tele/t":    false,
+			"d/18/@alive":     true,
+			"d/@x/@alive":     false,
+			"a/@x/b/y":        true,
+			"a/@x/@x/y":       false,
+			"a/@z/@x/y":       false,
+			"d/17/@tele/**":   true,
+			"d/17/@tele/*/@x": false,
+			"d/*/@tele/**":    false,
+		} {
+			if got := e.allowed(subj, 0, msgIndex(ACLPut), key) == (perm == ACLAllow); got != covered {
+				t.Errorf("%s rule, %s: covered %v, want %v", perm, key, got, covered)
+			}
+		}
+	}
+}
+
 // Queries through a Go router whose ACL denies queries on private/** to
 // every tcp node (default allow): public queries are answered, private ones
 // only get the final.
